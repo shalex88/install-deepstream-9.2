@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DeepStream 9.2.0 for x86-64 Ubuntu 24.04 and 26.04 on WSL2.
+# DeepStream 9.2.0 for Jetson and x86-64 Ubuntu on WSL2.
 set -euo pipefail
 export LC_ALL=C
 
@@ -26,14 +26,16 @@ die() {
 usage() {
     cat <<'USAGE'
 Usage:
-  ./deepstream-9.2.sh --install
-  ./deepstream-9.2.sh --remove
-  ./deepstream-9.2.sh --verify
+  ./install-deepstream-9.2.sh --install
+  ./install-deepstream-9.2.sh --remove
+  ./install-deepstream-9.2.sh --verify
 
-Ubuntu 24.04 uses NVIDIA's native Debian package with CUDA 13.2.
-Ubuntu 26.04 uses a private SDK and runtime under /opt, with CUDA 13.3.
-The 26.04 setup is experimental. Both paths require x86-64 WSL2 and a
-working NVIDIA Windows driver. Install and remove request sudo when needed.
+Jetson arm64 uses NVIDIA's native Debian package on L4T R39.2
+(JetPack 7.2.1). It uses the existing Jetson package repositories.
+On x86-64 WSL2, Ubuntu 24.04 uses NVIDIA's native Debian package with
+CUDA 13.2. Ubuntu 26.04 uses an experimental private SDK and runtime
+under /opt with CUDA 13.3. WSL2 requires a working NVIDIA Windows driver.
+Install and remove request sudo when needed.
 Remove uninstalls the SDK and its private runtime, retaining shared packages.
 USAGE
 }
@@ -47,12 +49,21 @@ cleanup() {
 trap cleanup EXIT
 
 check_platform() {
+    local architecture l4t
+    architecture=$(dpkg --print-architecture)
     . /etc/os-release
-    [[ "${ID:-}" == ubuntu && "$VERSION_ID" =~ ^(24|26)\.04$ &&
-        "$(dpkg --print-architecture)" == amd64 ]] ||
-        die 'Use x86-64 Ubuntu 24.04 or 26.04.'
-    grep -qi microsoft /proc/sys/kernel/osrelease || die 'Run this inside WSL.'
     sdk=/opt/nvidia/deepstream/deepstream-9.2
+    if [[ "$architecture" == arm64 ]]; then
+        l4t=$(dpkg-query -W -f='${db:Status-Status} ${Version}' nvidia-l4t-core 2>/dev/null || true)
+        [[ "$l4t" == 'installed 39.2.'* ]] || die 'Jetson requires L4T R39.2 (JetPack 7.2.1).'
+        platform=jetson
+        return
+    fi
+    [[ "${ID:-}" == ubuntu && "$VERSION_ID" =~ ^(24|26)\.04$ &&
+        "$architecture" == amd64 ]] ||
+        die 'Use Jetson arm64 or x86-64 Ubuntu 24.04 or 26.04 on WSL2.'
+    grep -qi microsoft /proc/sys/kernel/osrelease || die 'Run this inside WSL.'
+    platform=wsl
     if [[ "$VERSION_ID" == 26.04 ]]; then
         sdk="$prefix$sdk"
     fi
@@ -117,6 +128,32 @@ configure_cuda_repo() {
 
 package_status() {
     dpkg-query -W -f='${Status} ${Version}' "$1" 2>/dev/null || true
+}
+
+install_jetson() {
+    local package dependency
+    local -a missing=() dependencies=(
+        libnvinfer10 libnvinfer-plugin10 libnvonnxparsers10 libcudnn9-cuda-13
+        libnvjpeg-13-2 libcublas-13-2
+        gstreamer1.0-tools gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+        gstreamer1.0-plugins-ugly gstreamer1.0-libav libgstrtspserver-1.0-0
+        libjansson4 libyaml-cpp0.8 libmosquitto1
+    )
+    for dependency in "${dependencies[@]}"; do
+        [[ "$(package_status "$dependency")" == 'install ok installed '* ]] || missing+=("$dependency")
+    done
+    if [[ "$(package_status deepstream-9.2)" != "install ok installed $sdk_version" ]]; then
+        apt_update
+        install_packages ca-certificates curl
+        work_dir=$(mktemp -d)
+        chmod 0755 "$work_dir"
+        package=$(fetch_package "$sdk_release/deepstream-9.2_${sdk_version}_arm64.deb" \
+            3684921508c83774f2153d4b8ebcd9cc0258d3162bd98b2e24bb5120849732b3)
+        install_packages "$package" "${missing[@]}"
+    elif (( ${#missing[@]} )); then
+        apt_update
+        install_packages "${missing[@]}"
+    fi
 }
 
 install_ubuntu24() {
@@ -203,7 +240,7 @@ install_ubuntu26() {
     [[ -L "$launcher" ]] || ln -s -- "$prefix/deepstream-app" "$launcher"
 }
 
-remove_ubuntu24() {
+remove_native_package() {
     local plan removed status
     status=$(package_status deepstream-9.2)
     if [[ -z "$status" || "$status" == *'config-files '* ]]; then
@@ -267,8 +304,18 @@ install_runtime_launchers() {
 }
 
 verify() {
-    local version video model element
-    configure_runtime
+    local version video model element tracker_links
+    if [[ "$platform" == wsl ]]; then
+        configure_runtime
+    else
+        [[ -x "$sdk/bin/deepstream-app" ]] || die 'DeepStream 9.2 is missing. Run --install.'
+        # The tracker opens its low-level library at runtime, not during gst-inspect.
+        tracker_links=$(ldd "$sdk/lib/libnvds_nvmultiobjecttracker.so") || die 'Could not inspect the NvDCF tracker library.'
+        if [[ "$tracker_links" == *'not found'* ]]; then
+            printf '%s\n' "$tracker_links" >&2
+            die 'NvDCF tracker runtime dependencies could not load.'
+        fi
+    fi
     verify_dir=$(mktemp -d)
     export GST_REGISTRY="$verify_dir/registry.bin"
     for element in nvinfer nvstreammux nvtracker nvvideoconvert nvdsosd nvv4l2decoder nvv4l2h264enc; do
@@ -326,18 +373,31 @@ esac
 
 check_platform
 if [[ "$1" == --verify ]]; then
-    check_gpu
+    if [[ "$platform" == wsl ]]; then check_gpu; fi
     verify
     exit
 fi
 if (( EUID != 0 )); then
     exec sudo -- bash "$script_path" "$@"
 fi
-exec 9>/run/lock/deepstream-9.2-native-wsl.lock
+lock=/run/lock/deepstream-9.2-native-wsl.lock
+if [[ "$platform" == jetson ]]; then lock=/run/lock/deepstream-9.2-native-jetson.lock; fi
+exec 9>"$lock"
 flock 9
 
+if [[ "$platform" == jetson ]]; then
+    if [[ "$1" == --remove ]]; then
+        remove_native_package
+        printf 'DeepStream 9.2 removal complete on Jetson.\n'
+    else
+        install_jetson
+        printf 'DeepStream 9.2 installed on Jetson. Run --verify for GPU checks.\n'
+    fi
+    exit
+fi
+
 if [[ "$1" == --remove ]]; then
-    if [[ "$VERSION_ID" == 24.04 ]]; then remove_ubuntu24; else remove_ubuntu26; fi
+    if [[ "$VERSION_ID" == 24.04 ]]; then remove_native_package; else remove_ubuntu26; fi
     for tool in "${runtime_launchers[@]}" /usr/local/bin/deepstream-env; do
         if [[ -L "$tool" && "$(readlink -- "$tool")" == "$sdk/bin/deepstream-env" ]]; then
             rm -- "$tool"
